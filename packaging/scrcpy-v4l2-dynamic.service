@@ -1,0 +1,14 @@
+[Unit]
+Description=Dynamic on-demand scrcpy V4L2 virtual camera daemon
+After=default.target pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/scrcpy-v4l2 daemon
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,8 @@
+/target
+GEMINI.md
+*.swp
+*.swo
+.DS_Store
+pkg/
+src/pkg/
+*.pkg.tar.*
