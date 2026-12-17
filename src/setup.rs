@@ -5,6 +5,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 const MODULES_LOAD_PATH: &str = "/etc/modules-load.d/scrcpy-v4l2-dynamic.conf";
 const MODPROBE_PATH: &str = "/etc/modprobe.d/scrcpy-v4l2-dynamic.conf";
@@ -29,6 +31,12 @@ pub struct UninstallOptions {
 }
 
 pub fn run_setup(opts: SetupOptions) -> Result<()> {
+    if unsafe { libc::geteuid() } == 0 {
+        bail!(
+            "Do not run `{BIN_NAME} setup` as root (with sudo). Run it as your regular user; it will invoke sudo automatically only for the v4l2loopback kernel module steps."
+        );
+    }
+
     println!("==> Checking runtime dependencies...");
     check_binary("scrcpy")?;
     check_binary("adb")?;
@@ -56,41 +64,29 @@ pub fn run_setup(opts: SetupOptions) -> Result<()> {
 
     let clean_label = cfg.device.card_label.replace('"', "");
     let modules_content = "v4l2loopback\n";
-    let (modprobe_content, modprobe_args, load_desc) = if enable_obs_compat {
+    let (modprobe_content, required_devs, load_desc) = if enable_obs_compat {
         let obs_nr = cfg.device.video_nr + 1;
         let line = format!(
             "options v4l2loopback devices=2 video_nr={},{} card_label=\"{},OBS Virtual Camera\" exclusive_caps=1,1 max_buffers=2\n",
             cfg.device.video_nr, obs_nr, clean_label
         );
-        let args = vec![
-            "modprobe".to_string(),
-            "v4l2loopback".to_string(),
-            "devices=2".to_string(),
-            format!("video_nr={},{}", cfg.device.video_nr, obs_nr),
-            format!("card_label={clean_label},OBS Virtual Camera"),
-            "exclusive_caps=1,1".to_string(),
-            "max_buffers=2".to_string(),
+        let devs = vec![
+            PathBuf::from(&cfg.device.video_device),
+            PathBuf::from(format!("/dev/video{obs_nr}")),
         ];
         let desc = format!(
             "/dev/video{} ('{}') + /dev/video{} ('OBS Virtual Camera')",
             cfg.device.video_nr, clean_label, obs_nr
         );
-        (line, args, desc)
+        (line, devs, desc)
     } else {
         let line = format!(
             "options v4l2loopback video_nr={} card_label=\"{}\" exclusive_caps=1 max_buffers=2\n",
             cfg.device.video_nr, clean_label
         );
-        let args = vec![
-            "modprobe".to_string(),
-            "v4l2loopback".to_string(),
-            format!("video_nr={}", cfg.device.video_nr),
-            format!("card_label={clean_label}"),
-            "exclusive_caps=1".to_string(),
-            "max_buffers=2".to_string(),
-        ];
+        let devs = vec![PathBuf::from(&cfg.device.video_device)];
         let desc = format!("/dev/video{} ('{}')", cfg.device.video_nr, clean_label);
-        (line, args, desc)
+        (line, devs, desc)
     };
 
     if enable_obs_compat {
@@ -150,18 +146,56 @@ pub fn run_setup(opts: SetupOptions) -> Result<()> {
     sudo_write_file(MODULES_LOAD_PATH, modules_content)?;
     sudo_write_file(MODPROBE_PATH, &modprobe_content)?;
 
-    let dev_path = PathBuf::from(&cfg.device.video_device);
-    if !dev_path.exists() {
+    let missing_dev = required_devs.iter().any(|p| !p.exists());
+    if missing_dev {
+        // `modprobe v4l2loopback` is a silent no-op if the module is already loaded
+        // (for example, loaded earlier by OBS Studio on a different /dev/videoN).
+        if Path::new("/sys/module/v4l2loopback").exists() {
+            println!("v4l2loopback is already loaded without the requested device(s); reloading module...");
+            let _ = Command::new("systemctl")
+                .args(["--user", "stop", &format!("{APP_NAME}.service")])
+                .status();
+            let unload = Command::new("sudo")
+                .args(["modprobe", "-r", "v4l2loopback"])
+                .status()
+                .context("failed to run sudo modprobe -r v4l2loopback")?;
+            if !unload.success() {
+                bail!(
+                    "could not unload already-loaded v4l2loopback module (another app such as OBS Studio or a browser is likely using a virtual camera). Close apps using virtual cameras and re-run `{BIN_NAME} setup`, or reboot — boot persistence in {MODPROBE_PATH} has already been written."
+                );
+            }
+        }
+
         let status = Command::new("sudo")
-            .args(&modprobe_args)
+            .args(["modprobe", "v4l2loopback"])
             .status()
             .context("failed to run sudo modprobe v4l2loopback")?;
         if !status.success() {
             bail!(
-                "modprobe v4l2loopback failed. If v4l2loopback is already loaded without /dev/video{}, reload it or pass an existing video_nr.",
-                cfg.device.video_nr
+                "modprobe v4l2loopback failed. Check `dmesg | grep v4l2loopback` and {MODPROBE_PATH}."
             );
         }
+
+        // Wait briefly for udev to create device nodes and apply seat ACLs
+        for _ in 0..40 {
+            if required_devs.iter().all(|p| p.exists()) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let still_missing: Vec<String> = required_devs
+            .iter()
+            .filter(|p| !p.exists())
+            .map(|p| p.display().to_string())
+            .collect();
+        if !still_missing.is_empty() {
+            bail!(
+                "v4l2loopback loaded, but expected device(s) did not appear: {}. Check `dmesg | grep v4l2loopback` and any conflicting files in /etc/modprobe.d/.",
+                still_missing.join(", ")
+            );
+        }
+        println!("Loaded v4l2loopback ({load_desc})");
     }
 
     if !opts.no_systemd {
@@ -172,9 +206,26 @@ pub fn run_setup(opts: SetupOptions) -> Result<()> {
             .with_context(|| format!("failed to write {}", unit_path.display()))?;
         println!("Installed {}", unit_path.display());
 
+        let service = format!("{APP_NAME}.service");
         run_systemctl_user(&["daemon-reload"])?;
-        run_systemctl_user(&["enable", "--now", &format!("{APP_NAME}.service")])?;
-        println!("Enabled and started {APP_NAME}.service");
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", &service])
+            .status();
+        run_systemctl_user(&["enable", &service])?;
+        run_systemctl_user(&["restart", &service])?;
+
+        thread::sleep(Duration::from_millis(300));
+        let active = Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", &service])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !active {
+            bail!(
+                "{service} failed to stay running after startup. Check logs with:\n  journalctl --user -u {APP_NAME} -n 20 --no-pager"
+            );
+        }
+        println!("Enabled and started {service}");
     }
 
     println!("\nSetup complete! Check live status with: {BIN_NAME} status");
@@ -182,6 +233,12 @@ pub fn run_setup(opts: SetupOptions) -> Result<()> {
 }
 
 pub fn run_uninstall(opts: UninstallOptions) -> Result<()> {
+    if unsafe { libc::geteuid() } == 0 {
+        bail!(
+            "Do not run `{BIN_NAME} uninstall` as root (with sudo). Run it as your regular user; it will invoke sudo automatically if --remove-system is used."
+        );
+    }
+
     let unit_path = user_systemd_unit_path();
     println!("Planned uninstall actions:");
     println!("  1. [user] Stop, disable, and remove {}", unit_path.display());
@@ -278,20 +335,22 @@ fn detect_obs_installed() -> bool {
 
 fn find_existing_v4l2loopback_configs() -> Vec<String> {
     let mut hits = Vec::new();
-    let Ok(entries) = fs::read_dir("/etc/modprobe.d") else {
-        return hits;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("conf") {
+    for dir in ["/etc/modprobe.d", "/usr/lib/modprobe.d", "/run/modprobe.d"] {
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
-        }
-        if path.to_string_lossy() == MODPROBE_PATH {
-            continue;
-        }
-        if let Ok(text) = fs::read_to_string(&path) {
-            if text.contains("v4l2loopback") {
-                hits.push(path.display().to_string());
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("conf") {
+                continue;
+            }
+            if path.to_string_lossy() == MODPROBE_PATH {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&path) {
+                if text.contains("v4l2loopback") {
+                    hits.push(path.display().to_string());
+                }
             }
         }
     }
