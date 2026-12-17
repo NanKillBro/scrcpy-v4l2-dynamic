@@ -42,13 +42,13 @@ makepkg -si
 
 ## Quick Start
 
-1. Run the one-time setup (configures `/etc/modules-load.d` & `/etc/modprobe.d` for `v4l2loopback`, creates `~/.config/scrcpy-v4l2-dynamic/config.toml`, and enables the `systemd --user` service):
+1. Run the one-time setup (configures `/etc/modules-load.d` & `/etc/modprobe.d` for `v4l2loopback`, automatically reserves a second loopback device if **OBS Studio** is detected so OBS Virtual Camera continues working without conflict, creates `~/.config/scrcpy-v4l2-dynamic/config.toml`, and enables the `systemd --user` service):
 
    ```bash
    scrcpy-v4l2 setup
    ```
 
-   *(Preview changes first with `scrcpy-v4l2 setup --dry-run`.)*
+   *(Preview changes first with `scrcpy-v4l2 setup --dry-run`. Override OBS detection with `--obs-compat` or `--no-obs-compat`.)*
 
 2. Check daemon status:
 

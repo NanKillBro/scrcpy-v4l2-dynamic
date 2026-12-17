@@ -45,6 +45,12 @@ enum Commands {
         /// Virtual camera display name shown in apps
         #[arg(long)]
         card_label: Option<String>,
+        /// Reserve an extra v4l2loopback device for OBS Virtual Camera (auto-detected by default)
+        #[arg(long, conflicts_with = "no_obs_compat")]
+        obs_compat: bool,
+        /// Do not reserve an extra v4l2loopback device for OBS Virtual Camera
+        #[arg(long, conflicts_with = "obs_compat")]
+        no_obs_compat: bool,
         /// Preview actions without modifying the system
         #[arg(long)]
         dry_run: bool,
@@ -125,6 +131,8 @@ fn main() -> Result<()> {
         Commands::Setup {
             video_nr,
             card_label,
+            obs_compat,
+            no_obs_compat,
             dry_run,
             yes,
             no_systemd,
@@ -132,6 +140,13 @@ fn main() -> Result<()> {
         } => setup::run_setup(setup::SetupOptions {
             video_nr,
             card_label,
+            obs_compat: if obs_compat {
+                Some(true)
+            } else if no_obs_compat {
+                Some(false)
+            } else {
+                None
+            },
             config_path,
             dry_run,
             yes,

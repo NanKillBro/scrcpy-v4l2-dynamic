@@ -12,6 +12,7 @@ const MODPROBE_PATH: &str = "/etc/modprobe.d/scrcpy-v4l2-dynamic.conf";
 pub struct SetupOptions {
     pub video_nr: Option<u32>,
     pub card_label: Option<String>,
+    pub obs_compat: Option<bool>,
     pub config_path: PathBuf,
     pub dry_run: bool,
     pub yes: bool,
@@ -48,12 +49,53 @@ pub fn run_setup(opts: SetupOptions) -> Result<()> {
         cfg.device.card_label = label;
     }
 
+    let enable_obs_compat = match opts.obs_compat {
+        Some(v) => v,
+        None => detect_obs_installed(),
+    };
+
+    let clean_label = cfg.device.card_label.replace('"', "");
     let modules_content = "v4l2loopback\n";
-    let modprobe_content = format!(
-        "options v4l2loopback video_nr={} card_label=\"{}\" exclusive_caps=1 max_buffers=2\n",
-        cfg.device.video_nr,
-        cfg.device.card_label.replace('"', "")
-    );
+    let (modprobe_content, modprobe_args, load_desc) = if enable_obs_compat {
+        let obs_nr = cfg.device.video_nr + 1;
+        let line = format!(
+            "options v4l2loopback devices=2 video_nr={},{} card_label=\"{},OBS Virtual Camera\" exclusive_caps=1,1 max_buffers=2\n",
+            cfg.device.video_nr, obs_nr, clean_label
+        );
+        let args = vec![
+            "modprobe".to_string(),
+            "v4l2loopback".to_string(),
+            "devices=2".to_string(),
+            format!("video_nr={},{}", cfg.device.video_nr, obs_nr),
+            format!("card_label={clean_label},OBS Virtual Camera"),
+            "exclusive_caps=1,1".to_string(),
+            "max_buffers=2".to_string(),
+        ];
+        let desc = format!(
+            "/dev/video{} ('{}') + /dev/video{} ('OBS Virtual Camera')",
+            cfg.device.video_nr, clean_label, obs_nr
+        );
+        (line, args, desc)
+    } else {
+        let line = format!(
+            "options v4l2loopback video_nr={} card_label=\"{}\" exclusive_caps=1 max_buffers=2\n",
+            cfg.device.video_nr, clean_label
+        );
+        let args = vec![
+            "modprobe".to_string(),
+            "v4l2loopback".to_string(),
+            format!("video_nr={}", cfg.device.video_nr),
+            format!("card_label={clean_label}"),
+            "exclusive_caps=1".to_string(),
+            "max_buffers=2".to_string(),
+        ];
+        let desc = format!("/dev/video{} ('{}')", cfg.device.video_nr, clean_label);
+        (line, args, desc)
+    };
+
+    if enable_obs_compat {
+        println!("  [ok] OBS Studio detected/enabled: reserving extra loopback device for OBS Virtual Camera");
+    }
 
     // Check for pre-existing third-party v4l2loopback modprobe configs (e.g. OBS)
     let existing_conflicts = find_existing_v4l2loopback_configs();
@@ -72,10 +114,7 @@ pub fn run_setup(opts: SetupOptions) -> Result<()> {
     println!("\nPlanned actions:");
     println!("  1. [root] Write {MODULES_LOAD_PATH}");
     println!("  2. [root] Write {MODPROBE_PATH}");
-    println!(
-        "  3. [root] Load v4l2loopback kernel module (/dev/video{}, label '{}')",
-        cfg.device.video_nr, cfg.device.card_label
-    );
+    println!("  3. [root] Load v4l2loopback kernel module ({load_desc})");
     if !opts.config_path.exists() || opts.force_config {
         println!("  4. [user] Write config {}", opts.config_path.display());
     } else {
@@ -114,14 +153,7 @@ pub fn run_setup(opts: SetupOptions) -> Result<()> {
     let dev_path = PathBuf::from(&cfg.device.video_device);
     if !dev_path.exists() {
         let status = Command::new("sudo")
-            .args([
-                "modprobe",
-                "v4l2loopback",
-                &format!("video_nr={}", cfg.device.video_nr),
-                &format!("card_label={}", cfg.device.card_label),
-                "exclusive_caps=1",
-                "max_buffers=2",
-            ])
+            .args(&modprobe_args)
             .status()
             .context("failed to run sudo modprobe v4l2loopback")?;
         if !status.success() {
@@ -223,6 +255,27 @@ fn check_v4l2loopback_module() -> Result<()> {
     Ok(())
 }
 
+fn detect_obs_installed() -> bool {
+    if Command::new("which")
+        .arg("obs")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if Path::new("/usr/lib/obs-modules/core/linux-v4l2.so").exists()
+        || Path::new("/usr/lib/obs-plugins/linux-v4l2.so").exists()
+    {
+        return true;
+    }
+    Command::new("flatpak")
+        .args(["info", "com.obsproject.Studio"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 fn find_existing_v4l2loopback_configs() -> Vec<String> {
     let mut hits = Vec::new();
     let Ok(entries) = fs::read_dir("/etc/modprobe.d") else {
@@ -230,6 +283,9 @@ fn find_existing_v4l2loopback_configs() -> Vec<String> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("conf") {
+            continue;
+        }
         if path.to_string_lossy() == MODPROBE_PATH {
             continue;
         }
